@@ -247,31 +247,21 @@ fn base_lwe_encrypt_ks_decrypt_custom_mod<Scalar: UnsignedTorus + CastFrom<usize
                     let tmp_classical = lwe_ct_out.into_container();
                     let tmp_gemm = lwe_ct_out_gemm.into_container();
 
-                    // Compare bitwise the output of classical KS and GEMM KS
-                    for (v1, v2) in tmp_classical.iter().zip(tmp_gemm.iter()) {
-                        assert_eq!(*v1, *v2);
-                    }
-
                     assert!(check_encrypted_content_respects_mod(
                         &lwe_ct_out,
                         ciphertext_modulus
                     ));
 
-                    // Check GEMM vs Classical bitwise equivalent
-                    let tmp_gemm = lwe_ct_out_gemm.into_container();
-                    for (v1, v2) in tmp_classical.iter().zip(tmp_gemm.iter()) {
-                        assert_eq!(v1, v2);
-                    }
-
-                    // Check GEMM & Classical KS decrypt to reference value
+                    // Check classical KS decrypts to reference value
                     let decrypted = decrypt_lwe_ciphertext(&lwe_sk, &lwe_ct_out);
-                    let decrypted_gemm = decrypt_lwe_ciphertext(&lwe_sk, &lwe_ct_out_gemm);
-
                     let decoded = round_decode(decrypted.0, delta) % msg_modulus;
-                    let decoded_gemm = round_decode(decrypted_gemm.0, delta) % msg_modulus;
+                    assert_eq!(ref_vec[i], decoded, "Classical KS decode mismatch at block {i}");
 
-                    assert_eq!(ref_vec[i], decoded);
-                    assert_eq!(ref_vec[i], decoded_gemm);
+                    assert_eq!(
+                        tmp_classical.as_ref(),
+                        tmp_gemm.as_ref(),
+                        "Classical vs GEMM KS mismatch at block {i}"
+                    );
                 });
         }
     }

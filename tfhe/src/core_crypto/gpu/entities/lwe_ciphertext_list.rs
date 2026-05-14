@@ -4,7 +4,7 @@ use crate::core_crypto::prelude::{
     CiphertextModulus, Container, LweCiphertext, LweCiphertextCount, LweCiphertextList,
     LweDimension, LweSize, UnsignedInteger,
 };
-use tfhe_cuda_backend::cuda_bind::cuda_memcpy_async_gpu_to_gpu;
+use cuda_core::memory;
 
 /// A structure representing a vector of LWE ciphertexts with 64 bits of precision on the GPU.
 #[derive(Clone, Debug)]
@@ -118,13 +118,14 @@ impl<T: UnsignedInteger> CudaLweCiphertextList<T> {
             * std::mem::size_of::<T>();
         // Concatenate gpu_index memory, validating uniform shape along the way
         unsafe {
-            cuda_memcpy_async_gpu_to_gpu(
-                ptr,
-                first_item.0.d_vec.as_c_ptr(0),
-                size as u64,
-                streams.ptr[0],
-                streams.gpu_indexes[0].get(),
-            );
+            let stream = streams.oxide.streams[0].cu_stream();
+            memory::memcpy_dtod_async(
+                ptr as u64,
+                first_item.0.d_vec.as_c_ptr(0) as u64,
+                size,
+                stream,
+            )
+            .expect("Failed to copy GPU to GPU");
             ptr = ptr.wrapping_byte_add(size);
             for list in cuda_ciphertexts_list_vec {
                 assert_eq!(
@@ -142,13 +143,13 @@ impl<T: UnsignedInteger> CudaLweCiphertextList<T> {
                     ciphertext_modulus,
                     "All items must have the same ciphertext_modulus"
                 );
-                cuda_memcpy_async_gpu_to_gpu(
-                    ptr,
-                    list.0.d_vec.as_c_ptr(0),
-                    size as u64,
-                    streams.ptr[0],
-                    streams.gpu_indexes[0].get(),
-                );
+                memory::memcpy_dtod_async(
+                    ptr as u64,
+                    list.0.d_vec.as_c_ptr(0) as u64,
+                    size,
+                    stream,
+                )
+                .expect("Failed to copy GPU to GPU");
                 ptr = ptr.wrapping_byte_add(size);
             }
             streams.synchronize();

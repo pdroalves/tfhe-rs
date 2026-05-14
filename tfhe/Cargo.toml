@@ -67,6 +67,7 @@ tfhe-fft = { version = "0.10.1", path = "../tfhe-fft", features = [
 tfhe-ntt = { version = "0.7.1", path = "../tfhe-ntt" }
 pulp = { workspace = true, features = ["default"] }
 tfhe-cuda-backend = { version = "0.15.0", path = "../backends/tfhe-cuda-backend", optional = true }
+cuda-core = { path = "../../cuda-oxide/crates/cuda-core", optional = true }
 aligned-vec = { workspace = true, features = ["default", "serde"] }
 dyn-stack = { workspace = true, features = ["default"] }
 paste = { workspace = true }
@@ -108,7 +109,7 @@ shortint = ["dep:sha3", "dep:blake3"]
 integer = ["shortint", "dep:strum"]
 strings = ["integer"]
 internal-keycache = ["dep:fs2"]
-gpu = ["dep:tfhe-cuda-backend", "shortint"]
+gpu = ["dep:tfhe-cuda-backend", "dep:cuda-core", "shortint"]
 gpu-experimental-zk = ["gpu", "zk-pok", "tfhe-zk-pok/gpu-experimental"]
 gpu-experimental-multi-arch = [
     "gpu",

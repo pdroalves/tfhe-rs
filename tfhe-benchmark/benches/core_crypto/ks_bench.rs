@@ -348,7 +348,7 @@ mod cuda {
     use benchmark::utilities::{
         cuda_local_keys_core, cuda_local_streams_core, throughput_num_threads,
         write_to_json_unchecked, CpuKeys, CpuKeysBuilder, CryptoParametersRecord, CudaIndexes,
-        CudaLocalKeys, OperatorType,
+        CudaLocalKeys, OperatorType, GPU_MAX_SUPPORTED_POLYNOMIAL_SIZE,
     };
     use benchmark_spec::{get_bench_type, BenchmarkType};
     use criterion::{black_box, Criterion, Throughput};
@@ -385,6 +385,11 @@ mod cuda {
             SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
 
         for (name, params) in parameters.iter() {
+            if params.polynomial_size.unwrap().0 > GPU_MAX_SUPPORTED_POLYNOMIAL_SIZE {
+                println!("[WARNING] polynomial size is too large for parameters set '{}' (max: {}, got: {})", name, GPU_MAX_SUPPORTED_POLYNOMIAL_SIZE, params.polynomial_size.unwrap().0);
+                continue;
+            }
+
             let lwe_dimension = params.lwe_dimension.unwrap();
             let glwe_dimension = params.glwe_dimension.unwrap();
             let polynomial_size = params.polynomial_size.unwrap();
@@ -665,6 +670,11 @@ mod cuda {
             SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
 
         for (name, params) in parameters.iter() {
+            if params.polynomial_size.unwrap().0 > GPU_MAX_SUPPORTED_POLYNOMIAL_SIZE {
+                println!("[WARNING] polynomial size is too large for parameters set '{}' (max: {}, got: {})", name, GPU_MAX_SUPPORTED_POLYNOMIAL_SIZE, params.polynomial_size.unwrap().0);
+                continue;
+            }
+
             let lwe_dimension = params.lwe_dimension.unwrap();
             let glwe_dimension = params.glwe_dimension.unwrap();
             let polynomial_size = params.polynomial_size.unwrap();

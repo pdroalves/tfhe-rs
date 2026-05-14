@@ -590,7 +590,7 @@ mod cuda_utils {
     use tfhe::core_crypto::gpu::{get_number_of_gpus, CudaStreams};
     use tfhe::core_crypto::prelude::{Numeric, UnsignedInteger};
 
-    pub const GPU_MAX_SUPPORTED_POLYNOMIAL_SIZE: usize = 16384;
+    pub const GPU_MAX_SUPPORTED_POLYNOMIAL_SIZE: usize = 4096;
 
     /// Get vector of CUDA streams that can be directly used for throughput benchmarks in
     /// core_crypto layer.

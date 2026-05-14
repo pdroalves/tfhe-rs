@@ -2,9 +2,7 @@
 use crate::core_crypto::gpu::lwe_ciphertext_list::CudaLweCiphertextList;
 use crate::core_crypto::gpu::lwe_keyswitch_key::CudaLweKeyswitchKey;
 use crate::core_crypto::gpu::vec::CudaVec;
-use crate::core_crypto::gpu::{
-    cuda_closest_representable_64_async, keyswitch_async, keyswitch_gemm, CudaStreams,
-};
+use crate::core_crypto::gpu::{keyswitch_async, keyswitch_gemm, CudaStreams};
 use crate::core_crypto::prelude::UnsignedInteger;
 use std::cmp::min;
 
@@ -142,24 +140,3 @@ pub fn cuda_keyswitch_lwe_ciphertext<Scalar, KSKScalar>(
     }
 }
 
-pub fn cuda_closest_representable<Scalar>(
-    streams: &CudaStreams,
-    input: &CudaVec<Scalar>,
-    output: &mut CudaVec<Scalar>,
-    base_log: u32,
-    level_count: u32,
-) where
-    Scalar: UnsignedInteger,
-{
-    unsafe {
-        cuda_closest_representable_64_async(
-            streams.ptr[0],
-            streams.gpu_indexes[0].get(),
-            input.as_c_ptr(0),
-            output.as_mut_c_ptr(0),
-            base_log,
-            level_count,
-        );
-        streams.synchronize();
-    }
-}

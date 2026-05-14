@@ -1,0 +1,14 @@
+[package]
+name = "tfhe-cuda-oxide"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+description = "Pure-Rust CUDA backend for TFHE core-crypto operations using cuda-oxide"
+
+# Standalone workspace — built with `cargo oxide build`
+[workspace]
+
+[dependencies]
+cuda-device = { path = "../../../cuda-oxide/crates/cuda-device" }
+cuda-host = { path = "../../../cuda-oxide/crates/cuda-host" }
+cuda-core = { path = "../../../cuda-oxide/crates/cuda-core" }

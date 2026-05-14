@@ -5,20 +5,26 @@ use crate::core_crypto::prelude::Numeric;
 use std::collections::Bound::{Excluded, Included, Unbounded};
 use std::ffi::c_void;
 use std::marker::PhantomData;
-use tfhe_cuda_backend::cuda_bind::{
-    cuda_drop, cuda_malloc, cuda_malloc_async, cuda_memcpy_async_gpu_to_gpu,
-    cuda_memcpy_async_to_cpu, cuda_memcpy_async_to_gpu, cuda_memcpy_gpu_to_gpu, cuda_memset_async,
-    cuda_synchronize_device,
-};
+
+use cuda_core::memory;
+
+fn ptr_to_dptr(ptr: *mut c_void) -> u64 {
+    ptr as u64
+}
+
+fn dptr_to_ptr(dptr: u64) -> *mut c_void {
+    dptr as usize as *mut c_void
+}
+
+fn cu_stream(streams: &CudaStreams, index: usize) -> cuda_core::sys::CUstream {
+    streams.oxide.streams[index].cu_stream()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct GpuIndex(u32);
 
 impl GpuIndex {
-    /// Tries to create a GpuIndex
-    ///
-    /// * Returns Some(index) if index is < to the number of Gpu detected (see [get_number_of_gpus])
     pub fn try_new(index: u32) -> Option<Self> {
         if index < get_number_of_gpus() {
             Some(Self(index))
@@ -27,12 +33,6 @@ impl GpuIndex {
         }
     }
 
-    /// Creates a GpuIndex
-    ///
-    /// # Panics
-    ///
-    /// panics is index >=  to the number of Gpu detected
-    /// see [get_number_of_gpus])
     pub fn new(index: u32) -> Self {
         let num_gpus = get_number_of_gpus();
         assert!(
@@ -47,18 +47,6 @@ impl GpuIndex {
     }
 }
 
-/// A contiguous array type stored in the gpu memory.
-///
-/// Note:
-/// -----
-///
-/// Such a structure:
-/// + can be created via the `CudaStreams::malloc` function
-/// + can not be copied or cloned but can be (mutably) borrowed
-/// + frees the gpu memory on drop.
-///
-/// Put differently, it owns a region of the gpu memory at a given time. For this reason, regarding
-/// memory, it is pretty close to a `Vec`. That being said, it only present a very very limited api.
 #[derive(Debug)]
 pub struct CudaVec<T: Numeric> {
     pub ptr: Vec<*mut c_void>,
@@ -69,14 +57,20 @@ pub struct CudaVec<T: Numeric> {
 
 impl<T: Numeric> Clone for CudaVec<T> {
     fn clone(&self) -> Self {
-        let size = self.len as u64 * std::mem::size_of::<T>() as u64;
+        let size = self.len * std::mem::size_of::<T>();
         let mut cloned_vec = Vec::with_capacity(self.ptr.len());
         for (index, &gpu_index) in self.gpu_indexes.iter().enumerate() {
             unsafe {
-                cuda_synchronize_device(gpu_index.0);
-                let ptr = cuda_malloc(size, gpu_index.0);
-                cuda_memcpy_gpu_to_gpu(ptr, self.ptr[index], size, gpu_index.0);
-                cloned_vec.push(ptr);
+                let ctx = cuda_core::CudaContext::new(gpu_index.0 as usize)
+                    .expect("Failed to create CUDA context for clone");
+                let stream = ctx.new_stream().expect("Failed to create stream for clone");
+
+                let dptr = memory::malloc_sync(size)
+                    .expect("Failed to allocate GPU memory");
+                memory::memcpy_dtod_async(dptr, ptr_to_dptr(self.ptr[index]), size, stream.cu_stream())
+                    .expect("Failed to copy GPU memory");
+                stream.synchronize().expect("Failed to synchronize clone");
+                cloned_vec.push(dptr_to_ptr(dptr));
             }
         }
         Self {
@@ -89,52 +83,42 @@ impl<T: Numeric> Clone for CudaVec<T> {
 }
 
 impl<T: Numeric> CudaVec<T> {
-    /// This creates a `CudaVec` that holds memory of `len` elements
-    /// on the GPU with index `gpu_index`
     pub fn new(len: usize, streams: &CudaStreams, stream_index: u32) -> Self {
         let vec = unsafe { Self::new_async(len, streams, stream_index) };
         streams.synchronize();
         vec
     }
-    /// # Safety
-    ///
-    /// - `streams` __must__ be synchronized to guarantee computation has finished
+
     pub unsafe fn new_async(len: usize, streams: &CudaStreams, stream_index: u32) -> Self {
         let size = len as u64 * std::mem::size_of::<T>() as u64;
-        let ptr = cuda_malloc_async(
-            size,
-            streams.ptr[stream_index as usize],
-            streams.gpu_indexes[stream_index as usize].0,
-        );
-        cuda_memset_async(
-            ptr,
-            0u64,
-            size,
-            streams.ptr[stream_index as usize],
-            streams.gpu_indexes[stream_index as usize].0,
-        );
+        let stream = cu_stream(streams, stream_index as usize);
+
+        let dptr = memory::malloc_async(stream, size as usize)
+            .expect("Failed to allocate GPU memory async");
+        memory::memset_d8_async(dptr, 0, size as usize, stream)
+            .expect("Failed to memset GPU memory");
 
         Self {
-            ptr: vec![ptr; 1],
+            ptr: vec![dptr_to_ptr(dptr); 1],
             len,
             gpu_indexes: vec![streams.gpu_indexes[stream_index as usize]; 1],
             _phantom: PhantomData,
         }
     }
 
-    /// This creates a `CudaVec` that holds memory of
-    /// `len` elements on as many GPUs as there are `CudaStreams`
     pub fn new_multi_gpu(len: usize, streams: &CudaStreams) -> Self {
         let size = len as u64 * std::mem::size_of::<T>() as u64;
         let mut ptrs = Vec::with_capacity(streams.len());
-        for (i, &stream_ptr) in streams.ptr.iter().enumerate() {
-            let gpu_index = streams.gpu_indexes[i];
-            let ptr = unsafe { cuda_malloc_async(size, stream_ptr, gpu_index.0) };
+        for i in 0..streams.len() {
+            let stream = cu_stream(streams, i);
+            let dptr = unsafe { memory::malloc_async(stream, size as usize) }
+                .expect("Failed to allocate GPU memory");
             unsafe {
-                cuda_memset_async(ptr, 0u64, size, stream_ptr, gpu_index.0);
+                memory::memset_d8_async(dptr, 0, size as usize, stream)
+                    .expect("Failed to memset GPU memory");
             }
             streams.synchronize_one(i as u32);
-            ptrs.push(ptr);
+            ptrs.push(dptr_to_ptr(dptr));
         }
 
         Self {
@@ -145,26 +129,16 @@ impl<T: Numeric> CudaVec<T> {
         }
     }
 
-    /// # Safety
-    ///
-    /// - `streams` __must__ be synchronized to guarantee computation has finished, and inputs must
-    ///   not be dropped until streams is synchronised
     pub unsafe fn from_cpu_async(src: &[T], streams: &CudaStreams, stream_index: u32) -> Self {
         let mut res = Self::new(src.len(), streams, stream_index);
-        // We have to check that h_data is not empty, because cuda_memset with size 0 is invalid
         if !src.is_empty() {
             res.copy_from_cpu_async(src, streams, stream_index);
         }
         res
     }
 
-    /// # Safety
-    ///
-    /// - `streams` __must__ be synchronized to guarantee computation has finished, and inputs must
-    ///   not be dropped until streams is synchronised
     pub unsafe fn from_cpu_multi_gpu_async(src: &[T], streams: &CudaStreams) -> Self {
         let mut res = Self::new_multi_gpu(src.len(), streams);
-        // We have to check that h_data is not empty, because cuda_memset with size 0 is invalid
         if !src.is_empty() {
             res.copy_from_cpu_multi_gpu_async(src, streams);
         }
@@ -178,30 +152,18 @@ impl<T: Numeric> CudaVec<T> {
         streams.synchronize();
     }
 
-    /// # Safety
-    ///
-    /// - `streams` __must__ be synchronized to guarantee computation has finished, and inputs must
-    ///   not be dropped until streams is synchronised
     pub unsafe fn memset_async(&mut self, value: u64, streams: &CudaStreams, stream_index: u32) {
         let size = self.len() * std::mem::size_of::<T>();
-        // We check that self is not empty to avoid invalid pointers
         if size > 0 {
-            cuda_memset_async(
-                self.as_mut_c_ptr(stream_index),
-                value,
-                size as u64,
-                streams.ptr[stream_index as usize],
-                streams.gpu_indexes[stream_index as usize].0,
-            );
+            let stream = cu_stream(streams, stream_index as usize);
+            let dptr = ptr_to_dptr(self.as_mut_c_ptr(stream_index));
+            // memset_d8 sets bytes; for zero-fill this is correct
+            // For non-zero u64 values we'd need memset_d32 or manual fill
+            memory::memset_d8_async(dptr, value as u8, size, stream)
+                .expect("Failed to memset GPU memory");
         }
     }
 
-    /// Copies data from slice into `CudaVec`
-    ///
-    /// # Safety
-    ///
-    /// - [CudaStreams::synchronize] __must__ be called after the copy as soon as synchronization is
-    ///   required
     pub unsafe fn copy_from_cpu_async(
         &mut self,
         src: &[T],
@@ -212,55 +174,30 @@ impl<T: Numeric> CudaVec<T> {
     {
         assert!(self.len() >= src.len());
         let size = std::mem::size_of_val(src);
-
-        // We have to check that src is not empty, because Rust slice with size 0 results in an
-        // invalid pointer being passed to copy_to_gpu_async
         if size > 0 {
-            cuda_memcpy_async_to_gpu(
-                self.as_mut_c_ptr(stream_index),
-                src.as_ptr().cast(),
-                size as u64,
-                streams.ptr[stream_index as usize],
-                streams.gpu_indexes[stream_index as usize].0,
-            );
+            let stream = cu_stream(streams, stream_index as usize);
+            let dptr = ptr_to_dptr(self.as_mut_c_ptr(stream_index));
+            memory::memcpy_htod_async(dptr, src.as_ptr(), size, stream)
+                .expect("Failed to copy CPU to GPU");
         }
     }
 
-    /// Copies data from slice into `CudaVec`
-    ///
-    /// # Safety
-    ///
-    /// - [CudaStreams::synchronize] __must__ be called after the copy as soon as synchronization is
-    ///   required
     pub unsafe fn copy_from_cpu_multi_gpu_async(&mut self, src: &[T], streams: &CudaStreams)
     where
         T: Numeric,
     {
-        for (i, &stream_ptr) in streams.ptr.iter().enumerate() {
+        for i in 0..streams.len() {
             assert!(self.len() >= src.len());
             let size = std::mem::size_of_val(src);
-
-            // We have to check that src is not empty, because Rust slice with size 0 results in an
-            // invalid pointer being passed to copy_to_gpu_async
             if size > 0 {
-                let gpu_index = streams.gpu_indexes[i];
-                cuda_memcpy_async_to_gpu(
-                    self.get_mut_c_ptr(i as u32),
-                    src.as_ptr().cast(),
-                    size as u64,
-                    stream_ptr,
-                    gpu_index.0,
-                );
+                let stream = cu_stream(streams, i);
+                let dptr = ptr_to_dptr(self.get_mut_c_ptr(i as u32));
+                memory::memcpy_htod_async(dptr, src.as_ptr(), size, stream)
+                    .expect("Failed to copy CPU to GPU");
             }
         }
     }
 
-    /// Copies data between two `CudaVec`
-    ///
-    /// # Safety
-    ///
-    /// - [CudaStreams::synchronize] __must__ be called after the copy as soon as synchronization is
-    ///   required
     pub unsafe fn copy_from_gpu_async(
         &mut self,
         src: &Self,
@@ -271,24 +208,15 @@ impl<T: Numeric> CudaVec<T> {
     {
         assert!(self.len() >= src.len());
         let size = src.len() * std::mem::size_of::<T>();
-        // We check that src is not empty to avoid invalid pointers
         if size > 0 {
-            cuda_memcpy_async_gpu_to_gpu(
-                self.as_mut_c_ptr(stream_index),
-                src.as_c_ptr(stream_index),
-                size as u64,
-                streams.ptr[stream_index as usize],
-                streams.gpu_indexes[stream_index as usize].0,
-            );
+            let stream = cu_stream(streams, stream_index as usize);
+            let dst_dptr = ptr_to_dptr(self.as_mut_c_ptr(stream_index));
+            let src_dptr = ptr_to_dptr(src.as_c_ptr(stream_index) as *mut c_void);
+            memory::memcpy_dtod_async(dst_dptr, src_dptr, size, stream)
+                .expect("Failed to copy GPU to GPU");
         }
     }
 
-    /// Copies data between two `CudaVec`, selecting a range of `src` as target
-    ///
-    /// # Safety
-    ///
-    /// - [CudaStreams::synchronize] __must__ be called after the copy as soon as synchronization is
-    ///   required
     pub unsafe fn copy_src_range_gpu_to_gpu_async<R>(
         &mut self,
         range: R,
@@ -300,7 +228,6 @@ impl<T: Numeric> CudaVec<T> {
         T: Numeric,
     {
         let (start, end) = range_bounds_to_start_end(src.len(), range).into_inner();
-        // size is > 0 thanks to this check
         if end < start {
             return;
         }
@@ -308,25 +235,15 @@ impl<T: Numeric> CudaVec<T> {
         assert!(end < src.len());
         assert!(end - start < self.len());
 
-        let src_ptr = src
-            .as_c_ptr(stream_index)
-            .add(start * std::mem::size_of::<T>());
+        let src_dptr = ptr_to_dptr(src.as_c_ptr(stream_index) as *mut c_void)
+            + (start * std::mem::size_of::<T>()) as u64;
+        let dst_dptr = ptr_to_dptr(self.as_mut_c_ptr(stream_index));
         let size = (end - start + 1) * std::mem::size_of::<T>();
-        cuda_memcpy_async_gpu_to_gpu(
-            self.as_mut_c_ptr(stream_index),
-            src_ptr,
-            size as u64,
-            streams.ptr[stream_index as usize],
-            streams.gpu_indexes[stream_index as usize].0,
-        );
+        let stream = cu_stream(streams, stream_index as usize);
+        memory::memcpy_dtod_async(dst_dptr, src_dptr, size, stream)
+            .expect("Failed to copy GPU range");
     }
 
-    /// Copies data between two `CudaVec`, selecting a range of `self` as target
-    ///
-    /// # Safety
-    ///
-    /// - [CudaStreams::synchronize] __must__ be called after the copy as soon as synchronization is
-    ///   required
     pub unsafe fn copy_self_range_gpu_to_gpu_async<R>(
         &mut self,
         range: R,
@@ -338,48 +255,32 @@ impl<T: Numeric> CudaVec<T> {
         T: Numeric,
     {
         let (start, end) = range_bounds_to_start_end(self.len(), range).into_inner();
-        // size is > 0 thanks to this check
         if end < start {
             return;
         }
         assert!(end < self.len());
         assert!(end - start < src.len());
 
-        let dest_ptr = self
-            .as_mut_c_ptr(stream_index)
-            .add(start * std::mem::size_of::<T>());
+        let dst_dptr = ptr_to_dptr(self.as_mut_c_ptr(stream_index))
+            + (start * std::mem::size_of::<T>()) as u64;
+        let src_dptr = ptr_to_dptr(src.as_c_ptr(stream_index) as *mut c_void);
         let size = (end - start + 1) * std::mem::size_of::<T>();
-        cuda_memcpy_async_gpu_to_gpu(
-            dest_ptr,
-            src.as_c_ptr(stream_index),
-            size as u64,
-            streams.ptr[stream_index as usize],
-            streams.gpu_indexes[stream_index as usize].0,
-        );
+        let stream = cu_stream(streams, stream_index as usize);
+        memory::memcpy_dtod_async(dst_dptr, src_dptr, size, stream)
+            .expect("Failed to copy GPU range");
     }
 
-    /// Copies data from `CudaVec` into slice on a specific GPU
-    ///
-    /// # Safety
-    ///
-    /// - [CudaStreams::synchronize] __must__ be called as soon as synchronization is required
     pub unsafe fn copy_to_cpu_async(&self, dest: &mut [T], streams: &CudaStreams, stream_index: u32)
     where
         T: Numeric,
     {
         assert!(dest.len() >= self.len());
         let size = self.len() * std::mem::size_of::<T>();
-
-        // We have to check that self is not empty, because Rust slice with size 0 results in an
-        // invalid pointer being passed to copy_to_cpu_async
         if size > 0 {
-            cuda_memcpy_async_to_cpu(
-                dest.as_mut_ptr().cast(),
-                self.as_c_ptr(stream_index),
-                size as u64,
-                streams.ptr[stream_index as usize],
-                streams.gpu_indexes[stream_index as usize].0,
-            );
+            let stream = cu_stream(streams, stream_index as usize);
+            let src_dptr = ptr_to_dptr(self.as_c_ptr(stream_index) as *mut c_void);
+            memory::memcpy_dtoh_async(dest.as_mut_ptr(), src_dptr, size, stream)
+                .expect("Failed to copy GPU to CPU");
         }
     }
 
@@ -403,23 +304,16 @@ impl<T: Numeric> CudaVec<T> {
     {
         let (start, end) = range_bounds_to_start_end(self.len(), range).into_inner();
 
-        // Check the range is compatible with the vec
         if start > end || end >= self.len {
             None
         } else {
-            // Shift ptr
             let shifted_ptr: *mut c_void =
                 self.ptr[index].wrapping_byte_add(start * std::mem::size_of::<T>());
-
-            // Compute the length
             let new_len = end - start + 1;
-
-            // Create the slice
             Some(unsafe { CudaSlice::new(shifted_ptr, new_len, self.gpu_indexes[index]) })
         }
     }
 
-    // clippy complains as we only manipulate pointers, but we want to keep rust semantics
     #[allow(clippy::needless_pass_by_ref_mut)]
     pub(crate) fn as_mut_slice<R>(&mut self, range: R, index: usize) -> Option<CudaSliceMut<'_, T>>
     where
@@ -428,34 +322,24 @@ impl<T: Numeric> CudaVec<T> {
     {
         let (start, end) = range_bounds_to_start_end(self.len(), range).into_inner();
 
-        // Check the range is compatible with the vec
         if start > end || end >= self.len {
             None
         } else {
-            // Shift ptr
             let shifted_ptr: *mut c_void =
                 self.ptr[index].wrapping_byte_add(start * std::mem::size_of::<T>());
-
-            // Compute the length
             let new_len = end - start + 1;
-
-            // Create the slice
             Some(unsafe { CudaSliceMut::new(shifted_ptr, new_len, self.gpu_indexes[index]) })
         }
     }
 
-    /// Returns the GPU index at index
     pub fn gpu_index(&self, index: u32) -> GpuIndex {
         self.gpu_indexes[index as usize]
     }
 
-    /// Returns the number of elements in the vector, also referred to as its ‘length’,
-    /// on every GPU
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// Returns `true` if the CudaVec contains no elements on every GPU.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -471,25 +355,17 @@ impl<T: Numeric> CudaVec<T> {
     }
 }
 
-// SAFETY
-//
-// Behind the void* that is in the CudaPtr, the data is a contiguous
-// chunk of T on the GPU, so as long as T is Send/Sync CudaVec is.
-//
-// clippy complains that we impl Send on CudaVec while CudaPtr is non Send.
-// This is ok for us, as CudaPtr is meant to be a wrapper type that serves
-// as distinguishing ptr that points to cuda memory from pointers pointing to
-// CPU memory.
 #[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl<T> Send for CudaVec<T> where T: Send + Numeric {}
 unsafe impl<T> Sync for CudaVec<T> where T: Sync + Numeric {}
 
 impl<T: Numeric> Drop for CudaVec<T> {
-    /// Free memory on GPU for pointers in `ptr`
     fn drop(&mut self) {
-        for (i, &ptr) in self.ptr.iter().enumerate() {
-            let gpu_index = self.gpu_indexes[i];
-            unsafe { cuda_drop(ptr, gpu_index.0) };
+        for &ptr in &self.ptr {
+            let dptr = ptr_to_dptr(ptr);
+            if dptr != 0 {
+                let _ = unsafe { memory::free_sync(dptr) };
+            }
         }
     }
 }

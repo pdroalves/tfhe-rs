@@ -4,12 +4,11 @@ use crate::core_crypto::commons::utils::izip_eq;
 use crate::core_crypto::gpu::vec::GpuIndex;
 use crate::core_crypto::gpu::{
     fourier_transform_backward_as_torus_f128_async, fourier_transform_forward_as_torus_f128_async,
-    CudaStreams,
+    synchronize_device, CudaStreams,
 };
 use crate::core_crypto::prelude::*;
 use aligned_vec::avec;
 use fft_data::golden_v1::*;
-use tfhe_cuda_backend::cuda_bind::cuda_synchronize_device;
 
 fn test_roundtrip<Scalar: UnsignedTorus>() {
     let mut generator = new_random_generator();
@@ -52,7 +51,7 @@ fn test_roundtrip<Scalar: UnsignedTorus>() {
                 size as u32,
                 1,
             );
-            cuda_synchronize_device(0);
+            synchronize_device(0);
         }
 
         for (expected, actual) in izip_eq!(poly.as_ref().iter(), roundtrip.as_ref().iter()) {
@@ -145,3 +144,4 @@ fn test_roundtrip_u128() {
 fn test_regression_u128() {
     test_regression_128();
 }
+
